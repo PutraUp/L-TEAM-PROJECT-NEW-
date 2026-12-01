@@ -22,11 +22,24 @@ def generate_launch_description():
         models_dir = os.path.join(src_dir, 'models')
         world_file = os.path.join(src_dir, 'worlds', 'default.sdf')
 
-    # Deteksi otomatis DISPLAY (jika tidak ada di env, gunakan virtual display VNC :1 jika ada)
+    # Deteksi otomatis DISPLAY aktif (mencari socket VNC atau X11 aktif jika DISPLAY kosong)
     display_env = os.environ.get('DISPLAY')
-    if not display_env and os.path.exists('/tmp/.X11-unix/X1'):
-        display_env = ':1'
-        os.environ['DISPLAY'] = ':1'
+    if not display_env:
+        if os.path.exists('/tmp/.X11-unix'):
+            for sock in sorted(os.listdir('/tmp/.X11-unix'), reverse=True):
+                if sock.startswith('X') and sock[1:].isdigit():
+                    display_env = f":{sock[1:]}"
+                    os.environ['DISPLAY'] = display_env
+                    break
+        if not display_env:
+            display_env = ':15' if os.path.exists('/tmp/.X11-unix/X15') else ':1'
+            os.environ['DISPLAY'] = display_env
+
+    # Konfigurasi otomatis akselerasi hardware GPU NVIDIA (RTX 5080)
+    if os.path.exists('/dev/dri/card2'):
+        os.environ.setdefault('VGL_DISPLAY', '/dev/dri/card2')
+    os.environ.setdefault('__NV_PRIME_RENDER_OFFLOAD', '1')
+    os.environ.setdefault('__GLX_VENDOR_LIBRARY_NAME', 'nvidia')
 
     has_display = bool(display_env or os.environ.get('WAYLAND_DISPLAY'))
     default_headless = 'false' if has_display else 'true'
@@ -37,11 +50,18 @@ def generate_launch_description():
     start_agents = LaunchConfiguration('start_agents', default='true')
     use_ai = LaunchConfiguration('use_ai', default='true')
     use_virtual_spring = LaunchConfiguration('use_virtual_spring', default='false')
+    world_arg = LaunchConfiguration('world', default='industrial_warehouse.sdf')
 
     declare_use_sim_time = DeclareLaunchArgument(
         'use_sim_time',
         default_value='true',
         description='Use simulation (Gazebo) clock if true'
+    )
+
+    declare_world = DeclareLaunchArgument(
+        'world',
+        default_value='industrial_warehouse.sdf',
+        description='Nama file world SDF di dalam direktori worlds/ (default: industrial_warehouse.sdf)'
     )
 
     declare_headless = DeclareLaunchArgument(
@@ -68,7 +88,13 @@ def generate_launch_description():
         description='Gunakan rumus pegas virtual jika true (otomatis aktif saat use_ai:=false)'
     )
 
-    # Environment variables untuk Gazebo Sim
+    declare_enable_pointcloud = DeclareLaunchArgument(
+        'enable_pointcloud',
+        default_value='false',
+        description='Bridge 3D PointCloud2 dari Gazebo ke ROS 2 (berat, default false agar simulasi lancar)'
+    )
+
+    # Environment variables untuk Gazebo Sim & Akselerasi GPU NVIDIA
     current_gz_resource_path = os.environ.get('GZ_SIM_RESOURCE_PATH', '')
     gz_resource_env = SetEnvironmentVariable(
         name='GZ_SIM_RESOURCE_PATH',
@@ -80,7 +106,40 @@ def generate_launch_description():
         value=display_env if display_env else ':1'
     )
 
-    # Launch Gazebo Sim: dengan GUI
+    set_vgl_display_env = SetEnvironmentVariable(
+        name='VGL_DISPLAY',
+        value=os.environ.get('VGL_DISPLAY', '/dev/dri/card2')
+    )
+
+    set_prime_render_env = SetEnvironmentVariable(
+        name='__NV_PRIME_RENDER_OFFLOAD',
+        value='1'
+    )
+
+    set_glx_vendor_env = SetEnvironmentVariable(
+        name='__GLX_VENDOR_LIBRARY_NAME',
+        value='nvidia'
+    )
+
+    # Launch Gazebo Sim: dengan GUI (オフload ke GPU VirtualGL)
+    gz_args_gui = [
+        '-r ',
+        PathJoinSubstitution([
+            FindPackageShare('Simulasi-1'),
+            'worlds',
+            world_arg
+        ])
+    ]
+
+    gz_args_server = [
+        '-s -r ',
+        PathJoinSubstitution([
+            FindPackageShare('Simulasi-1'),
+            'worlds',
+            world_arg
+        ])
+    ]
+
     gz_sim_gui = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([
@@ -89,7 +148,7 @@ def generate_launch_description():
                 'gz_sim.launch.py'
             ])
         ),
-        launch_arguments={'gz_args': f"-r {world_file}"}.items(),
+        launch_arguments={'gz_args': gz_args_gui}.items(),
         condition=UnlessCondition(headless)
     )
 
@@ -102,7 +161,7 @@ def generate_launch_description():
                 'gz_sim.launch.py'
             ])
         ),
-        launch_arguments={'gz_args': f"-s -r {world_file}"}.items(),
+        launch_arguments={'gz_args': gz_args_server}.items(),
         condition=IfCondition(headless)
     )
 
@@ -152,14 +211,16 @@ def generate_launch_description():
         )
         spawn_robot_nodes.append(spawn_node)
 
-        # Bridge topik LiDAR dari Gazebo Sim ke ROS 2 (LaserScan 2D & PointCloud 3D)
+        # Bridge topik LiDAR 2D dari Gazebo Sim ke ROS 2
         ros_name = bot['name'].replace('-', '_')
         bridge_arguments.append(
             f"/{ros_name}/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan"
         )
-        bridge_arguments.append(
-            f"/{ros_name}/scan/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked"
-        )
+        # PointCloud 3D hanya di-bridge jika enable_pointcloud diset true (hemat CPU & GPU bandwidth)
+        if os.environ.get('ENABLE_POINTCLOUD', 'false').lower() in ('true', '1'):
+            bridge_arguments.append(
+                f"/{ros_name}/scan/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked"
+            )
 
         # Bridge Differential Drive: cmd_vel (ROS 2 -> Gazebo) dan odom (Gazebo -> ROS 2)
         agent_id = bot['id']
@@ -209,12 +270,17 @@ def generate_launch_description():
 
     ld = LaunchDescription()
     ld.add_action(declare_use_sim_time)
+    ld.add_action(declare_world)
     ld.add_action(declare_headless)
     ld.add_action(declare_start_agents)
     ld.add_action(declare_use_ai)
     ld.add_action(declare_use_virtual_spring)
+    ld.add_action(declare_enable_pointcloud)
     ld.add_action(gz_resource_env)
     ld.add_action(set_display_env)
+    ld.add_action(set_vgl_display_env)
+    ld.add_action(set_prime_render_env)
+    ld.add_action(set_glx_vendor_env)
     ld.add_action(gz_sim_gui)
     ld.add_action(gz_sim_server)
     for node in spawn_robot_nodes:

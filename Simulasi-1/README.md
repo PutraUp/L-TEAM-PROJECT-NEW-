@@ -186,7 +186,8 @@ src/Simulasi-1/
 ├── models/                             # Model SDF dan mesh robot
 │   ├── x1_robot-1/ s/d x1_robot-5/     # Deskripsi fisik robot & sensor (LiDAR, DiffDrive)
 ├── worlds/
-│   └── default.sdf                     # Dunia simulasi Gazebo (lantai bergrid & pencahayaan)
+│   ├── industrial_warehouse.sdf        # Lingkungan pabrik/gudang industri lengkap dengan objek rintangan fisik
+│   └── default.sdf                     # Lingkungan simulasi kosong standar (hanya lantai)
 ├── Simulasi_1/                         # Modul logika Python & Node ROS 2
 │   ├── DecentralizedAgentNode.py       # Node utama pengendali agen robot terdesentralisasi
 │   ├── uwb_tracker_node.py             # Node emulasi perangkat keras Cerdas UWB Tracker
@@ -266,20 +267,26 @@ Setelah pelatihan selesai, grafik konvergensi otomatis diperbarui di [`checkpoin
 
 ### 2. Menjalankan Simulasi di Gazebo
 
-Untuk mengeksekusi kontrol formasi secara langsung pada 5 robot di Gazebo Sim:
+Untuk mengeksekusi kontrol formasi secara langsung pada 5 robot di Gazebo Sim dengan akselerasi penuh **GPU NVIDIA RTX 5080 (VirtualGL)** agar visualisasi 3D sangat halus (*smooth* 60 FPS tanpa patah-patah):
 
-* **Mode AI Penuh (Menggunakan Bobot Latihan `best_actor.pth`)**:
+* **Menjalankan dengan Akselerasi GPU di Lingkungan Gudang Industri**:
   ```bash
+  # Otomatis memuat industrial_warehouse.sdf (default)
+  ./run_simulasi_gpu.sh use_ai:=true use_virtual_spring:=true
+
+  # Jika ingin memilih world kosong (tanpa rintangan):
+  ./run_simulasi_gpu.sh world:=default.sdf
+  ```
+
+* **Perintah Langsung via ros2 launch**:
+  ```bash
+  # Mode AI Penuh
   ros2 launch Simulasi-1 launch.launch.py use_ai:=true use_virtual_spring:=true
-  ```
 
-* **Mode Baseline Virtual Spring (Tanpa AI)**:
-  ```bash
+  # Mode Baseline Virtual Spring (Tanpa AI)
   ros2 launch Simulasi-1 launch.launch.py use_ai:=false use_virtual_spring:=true
-  ```
 
-* **Mode Headless (Server Saja, Tanpa Tampilan GUI 3D)**:
-  ```bash
+  # Mode Headless (Server Saja, Tanpa Tampilan GUI 3D)
   ros2 launch Simulasi-1 launch.launch.py headless:=true
   ```
 

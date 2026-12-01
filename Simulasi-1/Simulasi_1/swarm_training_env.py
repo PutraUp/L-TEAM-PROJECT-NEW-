@@ -53,6 +53,11 @@ class SwarmTrainingEnv:
         max_speed: float = 1.0,              # Kecepatan linear maksimum (m/s)
         arena_size: float = 8.0,             # Ukuran area acak spawn [-arena_size/2, +arena_size/2]
         collision_threshold: float = 0.6,    # Batas deteksi tabrakan fisik (meter)
+        enable_obstacles: bool = True,       # Aktifkan rintangan pilar/rak virtual + gaya APF saat training
+        num_obstacles: int = 4,              # Jumlah rintangan statis acak per episode
+        obs_radius: float = 0.45,            # Radius fisik rintangan statis (meter)
+        obs_influence_dist: float = 1.3,     # Radius pengaruh APF rintangan (sama dengan Gazebo)
+        obs_repulsion_gain: float = 0.6,     # Gain gaya tolak APF (sama dengan Gazebo)
     ):
         self.num_agents = num_agents
         self.dt = dt
@@ -65,6 +70,12 @@ class SwarmTrainingEnv:
         self.max_speed = max_speed
         self.arena_size = arena_size
         self.collision_threshold = collision_threshold
+        self.enable_obstacles = enable_obstacles
+        self.num_obstacles = num_obstacles
+        self.obs_radius = obs_radius
+        self.obs_influence_dist = obs_influence_dist
+        self.obs_repulsion_gain = obs_repulsion_gain
+        self.obstacles: List[Tuple[float, float, float]] = []
 
         # Matriks Formasi Belah Ketupat Acuan (Diamond Formation Target)
         # Digunakan untuk evaluasi formasi target
@@ -164,12 +175,37 @@ class SwarmTrainingEnv:
         # Perbarui koordinat titik kontrol hidung (front_end_transformation)
         self._update_front_points()
 
+        # Spawn rintangan statis virtual (pilar / rak gudang) untuk melatih ketahanan formasi
+        self.obstacles = []
+        if self.enable_obstacles and self.num_obstacles > 0:
+            obs_range = self.arena_size * 0.45  # [-3.6, 3.6] meter
+            min_clear_from_robot = self.obs_radius + 0.85
+            for _ in range(self.num_obstacles):
+                for _attempt in range(50):
+                    ox = float(self.rng.uniform(-obs_range, obs_range))
+                    oy = float(self.rng.uniform(-obs_range, obs_range))
+                    clear = True
+                    for i in range(self.num_agents):
+                        rx, ry = float(self.states[i, 0]), float(self.states[i, 1])
+                        if math.hypot(ox - rx, oy - ry) < min_clear_from_robot:
+                            clear = False
+                            break
+                    if clear:
+                        for (ex, ey, erad) in self.obstacles:
+                            if math.hypot(ox - ex, oy - ey) < (self.obs_radius + erad + 1.0):
+                                clear = False
+                                break
+                    if clear:
+                        self.obstacles.append((ox, oy, self.obs_radius))
+                        break
+
         obs = self._get_observations()
         info = {
             "step": self.current_step,
             "sim_time": 0.0,
             "randomized": randomize,
-            "initial_states": self.states.copy()
+            "initial_states": self.states.copy(),
+            "obstacles": list(self.obstacles),
         }
         return obs, info
 
@@ -264,9 +300,31 @@ class SwarmTrainingEnv:
 
         # Update kinematika untuk setiap robot menggunakan invers kinematika sepeda
         applied_cmds = []
+        obs_collisions = 0
         for i in range(self.num_agents):
             fx = float(actions_np[i, 0])
             fy = float(actions_np[i, 1])
+
+            # Tambahkan Gaya Tolak Rintangan Virtual (APF) agar AI belajar memulihkan formasi saat menghindar
+            if self.enable_obstacles and len(self.obstacles) > 0:
+                rx, ry = float(self.states[i, 0]), float(self.states[i, 1])
+                f_obs_x, f_obs_y = 0.0, 0.0
+                for (ox, oy, orad) in self.obstacles:
+                    dx = rx - ox
+                    dy = ry - oy
+                    dist_center = math.hypot(dx, dy)
+                    if dist_center < 1e-4:
+                        continue
+                    surface_dist = max(0.05, dist_center - orad)
+                    if surface_dist < 0.30:
+                        obs_collisions += 1
+                    if surface_dist < self.obs_influence_dist:
+                        f_rep = self.obs_repulsion_gain * (1.0 / surface_dist - 1.0 / self.obs_influence_dist) / (surface_dist ** 2)
+                        f_rep = min(f_rep, 1.2)
+                        f_obs_x += f_rep * (dx / dist_center)
+                        f_obs_y += f_rep * (dy / dist_center)
+                fx += f_obs_x
+                fy += f_obs_y
 
             # Batasi gaya maksimum
             f_mag = math.hypot(fx, fy)
@@ -353,6 +411,7 @@ class SwarmTrainingEnv:
             "mean_formation_error": float(total_dist_error / 10.0),
             "mean_dist_error": float(total_dist_error / 10.0),
             "collisions": collisions,
+            "obs_collisions": obs_collisions,
             "applied_cmds": applied_cmds,
             "pairwise_distances": pairwise_dists
         }

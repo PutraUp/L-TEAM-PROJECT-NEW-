@@ -73,6 +73,9 @@ class DecentralizedAgentNode(Node):
         self.declare_parameter('wheelbase', 0.5)            # Jarak antar-poros L (meter)
         self.declare_parameter('max_steer_rad', 0.523)      # Batas sudut setir (+-30 derajat)
         self.declare_parameter('model_weights_path', 'src/Simulasi-1/checkpoints/best_actor.pth') # Bobot model hasil training SAC
+        self.declare_parameter('obs_influence_dist', 1.3)   # Jarak mulai tolak rintangan LiDAR (meter)
+        self.declare_parameter('obs_repulsion_gain', 0.6)   # Gain gaya tolak rintangan APF
+        self.declare_parameter('corridor_centering_gain', 0.0) # Nonaktif secara default agar formasi belah ketupat tidak menyempit
 
         # 2. Pembacaan Parameter
         self.agent_id: int = self.get_parameter('agent_id').value
@@ -87,6 +90,9 @@ class DecentralizedAgentNode(Node):
         self.spring_k: float = self.get_parameter('spring_k').value
         self.wheelbase: float = self.get_parameter('wheelbase').value
         self.max_steer: float = self.get_parameter('max_steer_rad').value
+        self.obs_influence_dist: float = float(self.get_parameter('obs_influence_dist').value)
+        self.obs_repulsion_gain: float = float(self.get_parameter('obs_repulsion_gain').value)
+        self.corridor_centering_gain: float = float(self.get_parameter('corridor_centering_gain').value)
 
         # Tabel posisi spawn awal robot di dunia Gazebo (Diamond Formation)
         # Digunakan untuk mentransformasikan odometri lokal Gazebo DiffDrive (yang selalu mulai dari 0,0)
@@ -156,10 +162,12 @@ class DecentralizedAgentNode(Node):
         self.current_ang_vel: float = 0.0
         self.odom_received: bool = False
 
-        # Sensor LiDAR Data
+        # Sensor LiDAR Data & Gaya Tolak Rintangan APF
         self.min_front_dist: float = float('inf')
         self.min_left_dist: float = float('inf')
         self.min_right_dist: float = float('inf')
+        self.obs_fx_body: float = 0.0
+        self.obs_fy_body: float = 0.0
         self.scan_received: bool = False
 
         # Sensor UWB Data: neighbor_id -> measured_distance (m)
@@ -347,27 +355,66 @@ class DecentralizedAgentNode(Node):
         if total_samples == 0:
             return
 
-        # Sektor depan (+/- 30 derajat dari sumbu x robot)
-        # Sektor kiri (+30 s.d. +90 derajat)
-        # Sektor kanan (-90 s.d. -30 derajat)
-        deg_per_sample = 360.0 / total_samples
+        # Hitung sudut akurat tiap sinar (Gazebo gpu_lidar memakai min_angle=-pi s/d +pi, sehingga 0 rad = DEPAN)
+        inc = msg.angle_increment if msg.angle_increment != 0 else (2.0 * math.pi / total_samples)
+        angles = msg.angle_min + np.arange(total_samples) * inc
 
-        front_idx = int(30.0 / deg_per_sample)
-        front_left = valid_ranges[:front_idx]
-        front_right = valid_ranges[-front_idx:]
-        front_sector = np.concatenate([front_left, front_right])
-
-        left_start = int(30.0 / deg_per_sample)
-        left_end = int(90.0 / deg_per_sample)
-        left_sector = valid_ranges[left_start:left_end]
-
-        right_start = total_samples - int(90.0 / deg_per_sample)
-        right_end = total_samples - int(30.0 / deg_per_sample)
-        right_sector = valid_ranges[right_start:right_end]
+        # Sektor depan (+/- 35 derajat), kiri (+35 s.d. +100 derajat), kanan (-100 s.d. -35 derajat)
+        rad35 = math.radians(35.0)
+        rad100 = math.radians(100.0)
+        front_sector = valid_ranges[np.abs(angles) <= rad35]
+        left_sector = valid_ranges[(angles > rad35) & (angles <= rad100)]
+        right_sector = valid_ranges[(angles < -rad35) & (angles >= -rad100)]
 
         self.min_front_dist = float(np.min(front_sector)) if len(front_sector) > 0 else msg.range_max
         self.min_left_dist = float(np.min(left_sector)) if len(left_sector) > 0 else msg.range_max
         self.min_right_dist = float(np.min(right_sector)) if len(right_sector) > 0 else msg.range_max
+
+        # =====================================================================
+        # Artificial Potential Field (APF): Gaya Tolak Rintangan LiDAR
+        # =====================================================================
+        # Deteksi rintangan fisik (dinding, rak, pilar, palet) di dalam radius pengaruh
+        obs_mask = (valid_ranges < self.obs_influence_dist) & (valid_ranges > (msg.range_min + 0.05))
+        if np.any(obs_mask):
+            r = valid_ranges[obs_mask]
+            th = angles[obs_mask]
+
+            # Filter titik LiDAR yang mengenai robot tetangga (agar tidak salah mengira teman sebagai dinding!)
+            if self.odom_received and len(self.neighbor_states) > 0:
+                hx = self.current_x + r * np.cos(self.current_yaw + th)
+                hy = self.current_y + r * np.sin(self.current_yaw + th)
+                is_static_obs = np.ones(len(r), dtype=bool)
+                for nid, n_st in self.neighbor_states.items():
+                    if nid != self.agent_id and (n_st[0] != 0.0 or n_st[1] != 0.0):
+                        dist_sq = (hx - n_st[0]) ** 2 + (hy - n_st[1]) ** 2
+                        is_static_obs &= (dist_sq > (0.70 ** 2))
+                r = r[is_static_obs]
+                th = th[is_static_obs]
+
+            if len(r) > 0:
+                # Besaran gaya tolak per-sinar: F_rep = k * (1/r - 1/d0) * (1 / r^2)
+                f_mag = self.obs_repulsion_gain * (1.0 / r - 1.0 / self.obs_influence_dist) * (1.0 / (r ** 2))
+                f_mag = np.clip(f_mag, 0.0, 2.5)
+
+                # Vektor gaya tolak (mendorong robot menjauhi rintangan statis)
+                fx_body = -np.sum(f_mag * np.cos(th)) / float(total_samples) * 20.0
+                fy_body = -np.sum(f_mag * np.sin(th)) / float(total_samples) * 20.0
+
+                # Batasi magnitudo gaya APF agar tetap halus
+                f_norm = math.hypot(fx_body, fy_body)
+                if f_norm > 1.2:
+                    fx_body = (fx_body / f_norm) * 1.2
+                    fy_body = (fy_body / f_norm) * 1.2
+
+                self.obs_fx_body = float(fx_body)
+                self.obs_fy_body = float(fy_body)
+            else:
+                self.obs_fx_body = 0.0
+                self.obs_fy_body = 0.0
+        else:
+            self.obs_fx_body = 0.0
+            self.obs_fy_body = 0.0
+
         self.scan_received = True
 
     def uwb_callback(self, msg: String):
@@ -450,10 +497,13 @@ class DecentralizedAgentNode(Node):
         """
         cmd = Twist()
 
-        # Fitur Keamanan: Obstacle Avoidance menggunakan sensor LiDAR jika ada rintangan sangat dekat
-        if self.scan_received and self.min_front_dist < (self.safe_distance * 0.5):
-            cmd.linear.x = 0.0
-            cmd.angular.z = 0.6 if self.min_left_dist > self.min_right_dist else -0.6
+        # 1. Fitur Keamanan: Anti-Stuck & Reverse Recovery jika rintangan statis depan terlalu dekat (< 0.38 m)
+        if self.scan_received and self.min_front_dist < 0.38 and abs(self.obs_fx_body) > 0.05:
+            # Mundur perlahan sambil memutar kemudi menjauhi rintangan yang paling sempit
+            cmd.linear.x = -0.15
+            cmd.angular.z = 0.5 if self.min_left_dist > self.min_right_dist else -0.5
+            self.last_v = cmd.linear.x
+            self.last_delta = cmd.angular.z
             return cmd
 
         if not self.odom_received:
@@ -527,6 +577,20 @@ class DecentralizedAgentNode(Node):
             total_fx += ai_fx
             total_fy += ai_fy
 
+        # 3. Komponen Gaya Tolak Rintangan LiDAR (Artificial Potential Field / APF)
+        # Mentransformasikan vektor gaya tolak dari Body Frame robot ke Global Frame
+        if self.scan_received and (abs(self.obs_fx_body) > 1e-4 or abs(self.obs_fy_body) > 1e-4):
+            cos_yaw = math.cos(self.current_yaw)
+            sin_yaw = math.sin(self.current_yaw)
+            f_obs_x = self.obs_fx_body * cos_yaw - self.obs_fy_body * sin_yaw
+            f_obs_y = self.obs_fx_body * sin_yaw + self.obs_fy_body * cos_yaw
+            total_fx += f_obs_x
+            total_fy += f_obs_y
+
+        # 4. Soft Corridor Centering: Mencegah kawanan hanyut (drift) ke rak dinding di sumbu Y
+        # Membimbing robot agar tetap berada di dalam lorong utama gudang (sekitar y=0)
+        total_fy -= self.corridor_centering_gain * self.current_y
+
         # Jika kedua mode dinonaktifkan
         if not self.use_ai and not self.use_virtual_spring:
             cmd.linear.x = 0.0
@@ -557,6 +621,11 @@ class DecentralizedAgentNode(Node):
             max_steer=self.max_steer,
             eps=1e-5
         )
+
+        # Perlambat kecepatan maju secara dinamis jika ada rintangan di depan dalam jarak 0.9 m
+        if self.scan_received and self.min_front_dist < 0.9 and v_target > 0.0:
+            speed_factor = max(0.15, (self.min_front_dist - 0.45) / 0.45)
+            v_target = v_target * speed_factor
 
         self.last_fx = fx
         self.last_fy = fy
