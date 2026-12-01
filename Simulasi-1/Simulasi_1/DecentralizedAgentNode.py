@@ -76,6 +76,10 @@ class DecentralizedAgentNode(Node):
         self.declare_parameter('obs_influence_dist', 1.3)   # Jarak mulai tolak rintangan LiDAR (meter)
         self.declare_parameter('obs_repulsion_gain', 0.6)   # Gain gaya tolak rintangan APF
         self.declare_parameter('corridor_centering_gain', 0.0) # Nonaktif secara default agar formasi belah ketupat tidak menyempit
+        self.declare_parameter('enable_navigation', True)   # Aktifkan navigasi waypoint rute logistik gudang
+        self.declare_parameter('nav_gain', 0.45)            # Kecepatan dorong navigasi menuju waypoint (m/s)
+        self.declare_parameter('waypoint_tolerance', 1.2)   # Jarak toleransi pencapaian waypoint (meter)
+        self.declare_parameter('loop_waypoints', True)      # Ulangi rute logistik secara terus-menerus
 
         # 2. Pembacaan Parameter
         self.agent_id: int = self.get_parameter('agent_id').value
@@ -93,6 +97,24 @@ class DecentralizedAgentNode(Node):
         self.obs_influence_dist: float = float(self.get_parameter('obs_influence_dist').value)
         self.obs_repulsion_gain: float = float(self.get_parameter('obs_repulsion_gain').value)
         self.corridor_centering_gain: float = float(self.get_parameter('corridor_centering_gain').value)
+        self.enable_navigation: bool = bool(self.get_parameter('enable_navigation').value)
+        self.nav_gain: float = float(self.get_parameter('nav_gain').value)
+        self.waypoint_tolerance: float = float(self.get_parameter('waypoint_tolerance').value)
+        self.loop_waypoints: bool = bool(self.get_parameter('loop_waypoints').value)
+
+        # Rute Waypoint Logistik Gudang Industri (Loading Barat <-> Conveyor Belt Timur)
+        self.waypoints: List[Tuple[float, float, str]] = [
+            (4.5, 2.2, "Lorong Timur-Utara (Bypass Kargo)"),
+            (10.2, 0.0, "Zona Unloading (Conveyor Belt)"),
+            (4.5, -2.2, "Lorong Timur-Selatan"),
+            (0.0, 0.0, "Area Pusat Staging"),
+            (-4.5, 2.2, "Lorong Barat-Utara (Bypass Kargo)"),
+            (-10.2, 0.0, "Zona Loading Barat"),
+            (-4.5, -2.2, "Lorong Barat-Selatan"),
+            (0.0, 0.0, "Area Pusat Staging"),
+        ]
+        self.current_wp_idx: int = 0
+        self.mission_completed: bool = False
 
         # Tabel posisi spawn awal robot di dunia Gazebo (Diamond Formation)
         # Digunakan untuk mentransformasikan odometri lokal Gazebo DiffDrive (yang selalu mulai dari 0,0)
@@ -590,6 +612,39 @@ class DecentralizedAgentNode(Node):
         # 4. Soft Corridor Centering: Mencegah kawanan hanyut (drift) ke rak dinding di sumbu Y
         # Membimbing robot agar tetap berada di dalam lorong utama gudang (sekitar y=0)
         total_fy -= self.corridor_centering_gain * self.current_y
+
+        # 5. Navigasi Waypoint Logistik (Virtual Leader / Swarm Centroid Consensus)
+        if self.enable_navigation and not self.mission_completed and len(self.waypoints) > 0:
+            pts_x = [self.current_x]
+            pts_y = [self.current_y]
+            for nid, n_st in self.neighbor_states.items():
+                if nid != self.agent_id:
+                    pts_x.append(n_st[0])
+                    pts_y.append(n_st[1])
+            cx = sum(pts_x) / len(pts_x)
+            cy = sum(pts_y) / len(pts_y)
+
+            wx, wy, wp_name = self.waypoints[self.current_wp_idx]
+            dx_wp = wx - cx
+            dy_wp = wy - cy
+            dist_wp = math.hypot(dx_wp, dy_wp)
+
+            if dist_wp < self.waypoint_tolerance:
+                if self.current_wp_idx + 1 < len(self.waypoints):
+                    self.current_wp_idx += 1
+                elif self.loop_waypoints:
+                    self.current_wp_idx = 0
+                else:
+                    self.mission_completed = True
+                if self.agent_id == 0:
+                    next_wp = self.waypoints[self.current_wp_idx]
+                    self.get_logger().info(
+                        f"[MISI LOGISTIK] '{wp_name}' tercapai! Menuju -> {next_wp[2]} ({next_wp[0]}, {next_wp[1]})"
+                    )
+            else:
+                nav_mag = min(self.nav_gain, 0.4 * dist_wp)
+                total_fx += nav_mag * (dx_wp / dist_wp)
+                total_fy += nav_mag * (dy_wp / dist_wp)
 
         # Jika kedua mode dinonaktifkan
         if not self.use_ai and not self.use_virtual_spring:

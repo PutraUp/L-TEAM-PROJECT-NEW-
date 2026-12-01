@@ -50,6 +50,7 @@ def generate_launch_description():
     start_agents = LaunchConfiguration('start_agents', default='true')
     use_ai = LaunchConfiguration('use_ai', default='true')
     use_virtual_spring = LaunchConfiguration('use_virtual_spring', default='false')
+    enable_navigation = LaunchConfiguration('enable_navigation', default='true')
     world_arg = LaunchConfiguration('world', default='industrial_warehouse.sdf')
 
     declare_use_sim_time = DeclareLaunchArgument(
@@ -86,6 +87,12 @@ def generate_launch_description():
         'use_virtual_spring',
         default_value='true',
         description='Gunakan rumus pegas virtual jika true (otomatis aktif saat use_ai:=false)'
+    )
+
+    declare_enable_navigation = DeclareLaunchArgument(
+        'enable_navigation',
+        default_value='true',
+        description='Aktifkan navigasi waypoint rute logistik gudang jika true'
     )
 
     declare_enable_pointcloud = DeclareLaunchArgument(
@@ -264,6 +271,7 @@ def generate_launch_description():
             'total_agents': '5',
             'use_ai': use_ai,
             'use_virtual_spring': use_virtual_spring,
+            'enable_navigation': enable_navigation,
         }.items(),
         condition=IfCondition(start_agents)
     )
@@ -275,6 +283,7 @@ def generate_launch_description():
     ld.add_action(declare_start_agents)
     ld.add_action(declare_use_ai)
     ld.add_action(declare_use_virtual_spring)
+    ld.add_action(declare_enable_navigation)
     ld.add_action(declare_enable_pointcloud)
     ld.add_action(gz_resource_env)
     ld.add_action(set_display_env)
